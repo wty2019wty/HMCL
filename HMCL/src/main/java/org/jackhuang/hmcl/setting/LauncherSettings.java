@@ -499,6 +499,30 @@ public final class LauncherSettings extends ObservableSetting implements JsonSch
         return downloadThreads;
     }
 
+    /// Whether HMCL automatically selects the connection count of a single download:
+    /// misterdownloadmanager's default cap (8, grown by file size). Mirrors
+    /// [autoDownloadThreadsProperty()].
+    @SerializedName("autoDownloadConnections")
+    private final BooleanProperty autoDownloadConnections = new SimpleBooleanProperty(true);
+
+    /// Returns the automatic download connection count property.
+    public BooleanProperty autoDownloadConnectionsProperty() {
+        return autoDownloadConnections;
+    }
+
+    /// The maximum number of connections a single file download may open:
+    /// a large file is split among them, so each fetches its own range at once.
+    /// Used when [autoDownloadConnectionsProperty()] is false; 8 matches
+    /// misterdownloadmanager's default. Raising it helps lines that shape each
+    /// connection independently.
+    @SerializedName("downloadConnections")
+    private final IntegerProperty downloadConnections = new SimpleIntegerProperty(8);
+
+    /// Returns the per-file download connection count property.
+    public IntegerProperty downloadConnectionsProperty() {
+        return downloadConnections;
+    }
+
     /// The selected game version list download source.
     @SerializedName("versionListSource")
     private final ObjectProperty<DownloadSource> versionListSource = new RawPreservingObjectProperty<>(DownloadSource.DEFAULT);

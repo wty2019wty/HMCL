@@ -31,6 +31,7 @@ import org.jackhuang.hmcl.util.javafx.SafeStringConverter;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
 
@@ -173,7 +174,76 @@ public class DownloadSettingsPage extends StackPane {
                 }
             }, settings().autoDownloadThreadsProperty(), settings().downloadThreadsProperty()));
 
-            downloadList.getContent().addAll(fileCommonLocationSublist, downloadThreadsSublist);
+            ComponentSublist downloadConnectionsSublist = new ComponentSublist(() -> {
+                var downloadConnectionsList = new RadioChoiceList<Boolean>();
+                downloadConnectionsList.setChoices(
+                        new RadioChoiceList.Choice<>(i18n("settings.launcher.download.connections.auto"), true),
+                        new RadioChoiceList.Choice<>(i18n("settings.launcher.download.connections.custom"), false) {
+                            @Override
+                            protected boolean shouldDisableRightNodeWhenUnselected() {
+                                // 选“自动”时编辑框和滑条也保持可用：用户一改动数值
+                                // 就自动切到“自定义”（见下面的属性监听）。
+                                return false;
+                            }
+
+                            @Override
+                            protected Node createRightNode() {
+                                HBox hbox = new HBox(8);
+                                hbox.setViewOrder(-1);
+                                hbox.setAlignment(Pos.CENTER);
+                                // hbox.setPadding(new Insets(0, 0, 0, 30));
+
+                                // 滑条范围不变（1–32）；更大的值用旁边的输入框
+                                // （界限 [FetchTask.MAX_DOWNLOAD_CONNECTIONS]）。
+                                JFXSlider slider = new JFXSlider(1, 32,
+                                        FetchTask.DEFAULT_DOWNLOAD_CONNECTIONS);
+                                HBox.setHgrow(slider, Priority.ALWAYS);
+
+                                JFXTextField connectionsField = new JFXTextField();
+                                FXUtils.setLimitWidth(connectionsField, 60);
+                                FXUtils.bind(connectionsField, settings().downloadConnectionsProperty(), SafeStringConverter.fromInteger()
+                                        .restrict(it -> it >= 1 && it <= FetchTask.MAX_DOWNLOAD_CONNECTIONS)
+                                        .fallbackTo(FetchTask.DEFAULT_DOWNLOAD_CONNECTIONS)
+                                        .asPredicate(Validator.addTo(connectionsField)));
+
+                                var changedByField = new Holder<>(false);
+                                FXUtils.onChangeAndOperate(settings().downloadConnectionsProperty(), value -> {
+                                    changedByField.value = true;
+                                    slider.setValue(value.intValue());
+                                    changedByField.value = false;
+                                });
+                                slider.valueProperty().addListener((value, oldVal, newVal) -> {
+                                    if (changedByField.value) return;
+                                    settings().downloadConnectionsProperty().set(value.getValue().intValue());
+                                });
+
+                                hbox.getChildren().setAll(slider, connectionsField);
+                                return hbox;
+                            }
+                        }
+                );
+
+                downloadConnectionsList.selectedValueProperty().bindBidirectional(settings().autoDownloadConnectionsProperty());
+
+                // “自动”时也允许输入/拖动：数值一被改动就切到“自定义”选项。
+                settings().downloadConnectionsProperty().addListener((observable, oldValue, newValue) -> {
+                    if (settings().autoDownloadConnectionsProperty().get()
+                            && !Objects.equals(oldValue, newValue))
+                        downloadConnectionsList.selectedValueProperty().set(false);
+                });
+
+                return List.of(downloadConnectionsList);
+            });
+            downloadConnectionsSublist.setTitle(i18n("settings.launcher.download.connections"));
+            downloadConnectionsSublist.descriptionProperty().bind(Bindings.createStringBinding(() -> {
+                if (settings().autoDownloadConnectionsProperty().get()) {
+                    return i18n("settings.launcher.download.connections.auto");
+                } else {
+                    return Integer.toString(settings().downloadConnectionsProperty().get());
+                }
+            }, settings().autoDownloadConnectionsProperty(), settings().downloadConnectionsProperty()));
+
+            downloadList.getContent().addAll(fileCommonLocationSublist, downloadThreadsSublist, downloadConnectionsSublist);
             content.getChildren().addAll(ComponentList.createComponentListTitle(i18n("download")), downloadList);
         }
 

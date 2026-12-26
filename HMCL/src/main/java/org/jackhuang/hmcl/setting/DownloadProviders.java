@@ -12,6 +12,7 @@ import org.jetbrains.annotations.Nullable;
 
 import static org.jackhuang.hmcl.setting.SettingsManager.settings;
 import static org.jackhuang.hmcl.task.FetchTask.DEFAULT_CONCURRENCY;
+import static org.jackhuang.hmcl.task.FetchTask.DEFAULT_DOWNLOAD_CONNECTIONS;
 import static org.jackhuang.hmcl.util.logging.Logger.LOG;
 
 public final class DownloadProviders {
@@ -54,6 +55,14 @@ public final class DownloadProviders {
         settings().autoDownloadThreadsProperty().addListener(onChangeDownloadThreads);
         settings().downloadThreadsProperty().addListener(onChangeDownloadThreads);
         onChangeDownloadThreads.invalidated(null);
+
+        InvalidationListener onChangeDownloadConnections = observable ->
+                FetchTask.setMaxDownloadConnections(settings().autoDownloadConnectionsProperty().get()
+                        ? DEFAULT_DOWNLOAD_CONNECTIONS
+                        : settings().downloadConnectionsProperty().get());
+        settings().autoDownloadConnectionsProperty().addListener(onChangeDownloadConnections);
+        settings().downloadConnectionsProperty().addListener(onChangeDownloadConnections);
+        onChangeDownloadConnections.invalidated(null);
 
         FXUtils.onChangeAndOperate(settings().versionListSourceProperty(), PROVIDER::setVersionListSource);
         FXUtils.onChangeAndOperate(settings().fileDownloadSourceProperty(), PROVIDER::setFileSource);

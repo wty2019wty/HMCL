@@ -844,6 +844,20 @@ public abstract class FetchTask<T extends @Nullable Object> extends Task<T> {
         return downloadExecutorConcurrency;
     }
 
+    /// Sets the maximum number of connections a single segmented download may open
+    /// (the "download connections" setting; each connection is one range of the file).
+    @FXThread
+    public static void setMaxDownloadConnections(int connections) {
+        SegmentedDownloader.setMaxConnections(connections);
+    }
+
+    /// The largest connection count a single download may use ([SegmentedDownloader.MAX_CONNECTIONS_LIMIT]).
+    public static final int MAX_DOWNLOAD_CONNECTIONS = SegmentedDownloader.MAX_CONNECTIONS_LIMIT;
+
+    /// The default connection count cap of a single download
+    /// ([SegmentedDownloader.DEFAULT_MAX_CONNECTIONS], misterdownloadmanager's app default).
+    public static final int DEFAULT_DOWNLOAD_CONNECTIONS = SegmentedDownloader.DEFAULT_MAX_CONNECTIONS;
+
     private static volatile boolean initialized = false;
 
     public static void notifyInitialized() {
