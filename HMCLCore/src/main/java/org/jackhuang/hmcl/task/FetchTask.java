@@ -15,6 +15,7 @@ import java.io.*;
 import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
 import java.net.URLConnection;
+import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.*;
@@ -322,6 +323,9 @@ public abstract class FetchTask<T extends @Nullable Object> extends Task<T> {
     private T downloadHttp(TaskExecutionContext execution, WebURL url, int retry, Duration connectTimeout,
                            Duration readTimeout, boolean checkETag) throws DownloadException, InterruptedException {
         boolean useETag = checkETag;
+        /// Whether a segmented attempt already failed for this candidate: later attempts go
+        /// single-stream instead of repeating it.
+        boolean segmentedTried = false;
         if (checkETag) {
             // Handle cache
             try {
@@ -456,6 +460,19 @@ public abstract class FetchTask<T extends @Nullable Object> extends Task<T> {
                         long contentLength = responseInfo.headers().firstValueAsLong("content-length").orElse(-1L);
                         var contentEncoding = ContentEncoding.fromHeaders(responseInfo.headers());
 
+                        // Borrowed from misterdownloadmanager: a large response that supports
+                        // ranges is downloaded by several connections at once, split by speed
+                        // so that they all finish together.
+                        if (!segmentedTried && context == null && responseCode == HttpURLConnection.HTTP_OK
+                                && contentEncoding == ContentEncoding.IDENTITY
+                                && contentLength >= SegmentedDownloader.MIN_SIZE) {
+                            segmentedTried = true;
+                            @Nullable T segmented = downloadSegmented(execution, url, currentURI, connection,
+                                    responseInfo, contentLength, checkETag, bmclapiHash, connectTimeout, retry);
+                            if (segmented != null)
+                                return segmented;
+                        }
+
                         if (context != null && resumeRequested && responseCode != HttpURLConnection.HTTP_OK) {
                             if (resumeContext.canResume(responseCode, responseInfo)) {
                                 // Resume download
@@ -540,6 +557,61 @@ public abstract class FetchTask<T extends @Nullable Object> extends Task<T> {
         connection.disconnect();
     }
 
+    /// Downloads the current response with several connections at once, using the download
+    /// logic borrowed from misterdownloadmanager: the planner splits the file by connection
+    /// speed, every worker claims bytes before writing them at their positions, and a split
+    /// never cuts into bytes being written.
+    ///
+    /// @return `null` when the sink does not support positional writes; the caller then
+    ///         falls back to the single-stream download
+    /// @throws Exception if the segmented download fails; the context is closed and the
+    ///         caller retries or tries another candidate
+    private @Nullable T downloadSegmented(TaskExecutionContext execution, WebURL url, WebURL finalUrl,
+                                          @Nullable HttpURLConnection connection, UrlResponseInfo responseInfo,
+                                          long contentLength, boolean checkETag, @Nullable String bmclapiHash,
+                                          Duration connectTimeout, int retry) throws Exception {
+        Context<T> context = getContext(responseInfo, checkETag, bmclapiHash);
+        @Nullable FileChannel channel;
+        try {
+            channel = context.openSegmented(contentLength);
+        } catch (IOException e) {
+            channel = null;
+        }
+        if (channel == null) {
+            IOUtils.closeQuietly(context);
+            return null;
+        }
+
+        // Learn the file's validators from the response: If-Range tells a changed file,
+        // which then answers 200 and is carried by the connection streaming from byte 0.
+        @Nullable String eTag = responseInfo.headers().firstValue("etag").orElse(null);
+        @Nullable String lastModified = responseInfo.headers().firstValue("last-modified").orElse(null);
+        @Nullable String ifRange = isStrongETag(eTag) ? eTag
+                : StringUtils.isNotBlank(lastModified) ? lastModified : null;
+
+        int connections = SegmentedDownloader.connectionsFor(contentLength);
+        SegmentPlanner planner = new SegmentPlanner(contentLength, SegmentedDownloader.MIN_SPLIT, System::nanoTime);
+        planner.setPreemptAfter(SegmentedDownloader.PREEMPT_AFTER_NANOS);
+        planner.setStallAfter(SegmentedDownloader.STALL_AFTER_NANOS);
+        // A fresh download is first spread over its connections in equal segments, so their
+        // first requests ask for no more than they will keep.
+        planner.spread(connections);
+
+        TaskProgress progress = execution.progress();
+        try {
+            SegmentedDownloader downloader = new SegmentedDownloader(execution, progress, planner,
+                    channel, contentLength, finalUrl, ifRange,
+                    (int) connectTimeout.toMillis(), retry, connections);
+            try (InputStream probeBody = Objects.requireNonNull(connection).getInputStream()) {
+                downloader.run(probeBody);
+            }
+            return context.finish();
+        } catch (Exception e) {
+            IOUtils.closeQuietly(context, e);
+            throw e;
+        }
+    }
+
     /// Downloads a non-HTTP candidate through its installed URL handler, retrying I/O failures.
     private T downloadNotHttp(TaskExecutionContext execution, WebURL url, int retry, Duration connectTimeout,
                               Duration readTimeout) throws DownloadException, InterruptedException {
@@ -611,7 +683,9 @@ public abstract class FetchTask<T extends @Nullable Object> extends Task<T> {
         }, 0, 1000);
     }
 
-    private static void updateDownloadSpeed(long speed) {
+    /// Adds `speed` bytes to the download speed observed by [SPEED_EVENT]. Shared with
+    /// [SegmentedDownloader], whose workers commit bytes on their own threads.
+    static void updateDownloadSpeed(long speed) {
         downloadSpeed.addAndGet(speed);
     }
 
@@ -682,6 +756,18 @@ public abstract class FetchTask<T extends @Nullable Object> extends Task<T> {
         ///
         /// @throws IOException if validation or publication fails
         public abstract R finish() throws IOException;
+
+        /// Opens positional writing for a segmented download of `size` bytes: the downloader
+        /// writes claimed bytes at their positions through the returned channel, instead of
+        /// appending them through [#write]. The default returns null, meaning unsupported;
+        /// the download then stays on a single connection.
+        ///
+        /// @param size the file's total bytes
+        /// @return the positional-write channel, or null if unsupported
+        /// @throws IOException if the channel cannot be opened
+        public @Nullable FileChannel openSegmented(long size) throws IOException {
+            return null;
+        }
 
         /// Releases temporary resources without committing the response.
         ///

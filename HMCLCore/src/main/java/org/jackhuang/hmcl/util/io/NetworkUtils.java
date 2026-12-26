@@ -38,6 +38,14 @@ public final class NetworkUtils {
     public static final Duration TIMEOUT = Duration.ofSeconds(10);
     public static final int TIMEOUT_MILLIS = (int) TIMEOUT.toMillis();
 
+    static {
+        // 连接复用（keep-alive 缓存）默认每个目标只留 5 条空闲连接，不够分段
+        // 下载在段之间复用 socket 和 TLS 会话用。尽早设置，KeepAliveCache
+        // 加载时读到的就是它。
+        if (System.getProperty("http.maxConnections") == null)
+            System.setProperty("http.maxConnections", "16");
+    }
+
     private NetworkUtils() {
     }
 

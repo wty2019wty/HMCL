@@ -8,11 +8,13 @@ import org.jackhuang.hmcl.util.DigestUtils;
 import org.jackhuang.hmcl.util.io.ChecksumMismatchException;
 import org.jackhuang.hmcl.util.io.CompressingUtils;
 import org.jackhuang.hmcl.util.io.FileUtils;
+import org.jackhuang.hmcl.util.io.IOUtils;
 import org.jackhuang.hmcl.util.io.UrlResponseInfo;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileSystem;
@@ -194,6 +196,20 @@ public class FileDownloadTask extends FetchTask<@Nullable Void> {
             /// Whether the temporary file has been moved to the destination.
             private boolean moved;
 
+            /// Whether the bytes arrived by positional writes (a segmented download), so the
+            /// checksum is computed by scanning the file afterwards instead of as they streamed.
+            private boolean segmented;
+
+            /// {@inheritDoc}
+            @Override
+            public @Nullable FileChannel openSegmented(long size) throws IOException {
+                // Pre-size the file: the holes created by truncating don't occupy disk on
+                // NTFS (sparse file), so every connection can write at its position at once.
+                fileOutput.truncate(size);
+                segmented = true;
+                return fileOutput;
+            }
+
             /// {@inheritDoc}
             @Override
             public void write(byte[] buffer, int offset, int len) throws IOException {
@@ -212,6 +228,18 @@ public class FileDownloadTask extends FetchTask<@Nullable Void> {
             @Override
             public @Nullable Void finish() throws IOException {
                 fileOutput.close();
+
+                if (segmented && digest != null) {
+                    // A segmented download writes at positions, so bytes don't arrive in
+                    // order: the checksum is computed by scanning the file once afterwards.
+                    try (InputStream in = Files.newInputStream(temp)) {
+                        byte[] buffer = new byte[IOUtils.DEFAULT_BUFFER_SIZE];
+                        int len;
+                        while ((len = in.read(buffer)) >= 0) {
+                            digest.update(buffer, 0, len);
+                        }
+                    }
+                }
 
                 checkIntegrity(temp);
 
