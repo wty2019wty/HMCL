@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH AdditionRef-HMCL
 package org.jackhuang.hmcl.game;
 
+import com.google.gson.JsonObject;
 import javafx.application.Platform;
 import org.glavo.url.WebURL;
 import org.jackhuang.hmcl.download.ComponentRemoteVersion;
@@ -36,11 +37,14 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.net.http.HttpHeaders;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -201,6 +205,145 @@ public final class DefaultGameRepositoryDraftTest {
         assertEquals("example.Main", stored.mainClass());
     }
 
+    /// Deletes completed commit rollback directories, including files with the read-only attribute.
+    @Test
+    public void testOpenDraftDeletesCommittedRollbackDirectories(@TempDir Path tempDirectory) throws IOException {
+        TestRepository repository = new TestRepository(tempDirectory);
+        Path committed = tempDirectory.resolve(".hmcl/repository-drafts/commit-123");
+        Path stale = Files.createDirectories(committed.resolve("removed/instance-456"));
+        Files.writeString(committed.resolve("committed"), "");
+        Path readOnlyFile = Files.writeString(stale.resolve("readonly.txt"), "stale");
+        try {
+            Files.setAttribute(readOnlyFile, "dos:readonly", true);
+        } catch (IOException | RuntimeException ignored) {
+            // 非 Windows 平台没有只读属性时跳过属性设置，仍验证目录被清理。
+        }
+        Path kept = Files.createDirectories(tempDirectory.resolve(".hmcl/repository-drafts/keep-me"));
+
+        try (DefaultGameRepositoryDraft draft = repository.openDraft()) {
+            assertFalse(Files.exists(committed));
+            assertTrue(Files.isDirectory(kept));
+            assertFalse(Files.exists(stale.resolve("readonly.txt")));
+        }
+    }
+
+    /// Keeps legacy non-empty rollback directories whose original targets are unknown.
+    @Test
+    public void testOpenDraftPreservesUnjournaledRollbackDirectories(@TempDir Path tempDirectory) throws IOException {
+        TestRepository repository = new TestRepository(tempDirectory);
+        Path legacy = Files.createDirectories(tempDirectory.resolve(".hmcl/repository-drafts/commit-legacy/removed/instance-1"));
+        Path data = Files.writeString(legacy.resolve("save.dat"), "important");
+
+        try (DefaultGameRepositoryDraft draft = repository.openDraft()) {
+            assertTrue(Files.exists(data));
+        }
+    }
+
+    /// Rolls back an instance root moved aside by an interrupted commit.
+    @Test
+    public void testOpenDraftRestoresInterruptedRemoval(@TempDir Path tempDirectory) throws IOException {
+        TestRepository repository = new TestRepository(tempDirectory);
+        GameInstanceID id = new GameInstanceID("instance");
+        Path originalRoot = repository.getLayout().getInstanceRoot(id);
+        Path rollbackDirectory = tempDirectory.resolve(".hmcl/repository-drafts/commit-123");
+        Path rollbackRoot = Files.createDirectories(rollbackDirectory.resolve("removed/instance-456"));
+        Files.writeString(rollbackRoot.resolve("data.txt"), "saved");
+        writeJournalEntry(rollbackDirectory, "removed", originalRoot, rollbackRoot, false);
+
+        try (DefaultGameRepositoryDraft draft = repository.openDraft()) {
+            assertTrue(Files.isRegularFile(originalRoot.resolve("data.txt")));
+            assertEquals("saved", Files.readString(originalRoot.resolve("data.txt")));
+            assertFalse(Files.exists(rollbackDirectory));
+        }
+    }
+
+    /// Restores a file backed up by an interrupted commit.
+    @Test
+    public void testOpenDraftRestoresInterruptedFileReplacement(@TempDir Path tempDirectory) throws IOException {
+        TestRepository repository = new TestRepository(tempDirectory);
+        GameInstanceID id = new GameInstanceID("instance");
+        Path target = Files.createDirectories(repository.getLayout().getInstanceRoot(id)).resolve("instance.json");
+        Files.writeString(target, "new");
+        Path rollbackDirectory = tempDirectory.resolve(".hmcl/repository-drafts/commit-456");
+        Path backup = Files.createDirectories(rollbackDirectory.resolve("backups")).resolve("manifest-1.json");
+        Files.writeString(backup, "old");
+        writeJournalEntry(rollbackDirectory, "file", target, backup, true);
+
+        try (DefaultGameRepositoryDraft draft = repository.openDraft()) {
+            assertEquals("old", Files.readString(target));
+            assertFalse(Files.exists(rollbackDirectory));
+        }
+    }
+
+    /// Deletes a file created by an interrupted commit when no prior target existed.
+    @Test
+    public void testOpenDraftDeletesInterruptedCreatedFile(@TempDir Path tempDirectory) throws IOException {
+        TestRepository repository = new TestRepository(tempDirectory);
+        GameInstanceID id = new GameInstanceID("instance");
+        Path target = Files.createDirectories(repository.getLayout().getInstanceRoot(id)).resolve("instance.json");
+        Files.writeString(target, "new");
+        Path rollbackDirectory = tempDirectory.resolve(".hmcl/repository-drafts/commit-789");
+        Files.createDirectories(rollbackDirectory);
+        writeJournalEntry(rollbackDirectory, "file", target, null, false);
+
+        try (DefaultGameRepositoryDraft draft = repository.openDraft()) {
+            assertFalse(Files.exists(target));
+            assertFalse(Files.exists(rollbackDirectory));
+        }
+    }
+
+    /// Skips cleanup while another process holds the cleanup lock.
+    @Test
+    public void testCleanupSkipsWhenLockHeld(@TempDir Path tempDirectory) throws IOException {
+        TestRepository repository = new TestRepository(tempDirectory);
+        Path rollbackParent = tempDirectory.resolve(".hmcl/repository-drafts");
+        Path committed = tempDirectory.resolve(".hmcl/repository-drafts/commit-999");
+        Files.createDirectories(committed);
+        Files.writeString(committed.resolve("committed"), "");
+
+        // 模拟另一进程持有清理锁：当前清理应直接跳过而不删除目录。
+        try (FileChannel channel = FileChannel.open(rollbackParent.resolve(".cleanup.lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock lock = channel.tryLock()) {
+            if (lock == null) {
+                // 当前 JVM 已持有锁（同 JVM 的 tryLock 会抛 OverlappingFileLockException）时无法验证跳过逻辑。
+                return;
+            }
+            try (DefaultGameRepositoryDraft draft = repository.openDraft()) {
+                assertTrue(Files.isDirectory(committed));
+            }
+        }
+    }
+
+    /// Writes one rollback journal entry for cleanup tests.
+    ///
+    /// @param rollbackDirectory the rollback directory receiving the journal
+    /// @param type              the journal entry type
+    /// @param target            the permanent target path
+    /// @param stored            the stored rollback path, or `null` when absent
+    /// @param targetExisted     whether the target existed before the operation
+    /// @throws IOException if the journal cannot be written
+    private static void writeJournalEntry(
+            Path rollbackDirectory,
+            String type,
+            Path target,
+            @Nullable Path stored,
+            boolean targetExisted) throws IOException {
+        JsonObject entry = new JsonObject();
+        entry.addProperty("type", type);
+        entry.addProperty("target", target.toAbsolutePath().normalize().toString());
+        if (stored != null) {
+            entry.addProperty("stored", stored.toAbsolutePath().normalize().toString());
+        }
+        entry.addProperty("targetExisted", targetExisted);
+        Files.createDirectories(rollbackDirectory);
+        Files.writeString(
+                rollbackDirectory.resolve("operations.jsonl"),
+                JsonUtils.UGLY_GSON.toJson(entry) + "\n",
+                StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.APPEND);
+    }
+
     /// Materializes a completed client JAR only while committing the new instance.
     @Test
     public void testCommitMaterializesPrimaryJar(@TempDir Path tempDirectory) throws IOException {
@@ -338,6 +481,31 @@ public final class DefaultGameRepositoryDraftTest {
         assertEquals(renamedId, repository.getInstance(childId).getManifest().inheritsFrom());
         assertFalse(Files.exists(repository.getLayout().getInstanceRoot(parentId)));
         assertTrue(Files.isRegularFile(repository.getLayout().getInstanceJson(renamedId)));
+    }
+
+    /// Renaming an instance also moves its modpack-update backup directories to the new name.
+    @Test
+    public void testRenameMovesModpackBackups(@TempDir Path tempDirectory) throws IOException {
+        TestRepository repository = new TestRepository(tempDirectory);
+        GameInstanceID parentId = new GameInstanceID("parent");
+        GameInstanceID renamedId = new GameInstanceID("renamed");
+        repository.save(new GameInstanceManifest(parentId));
+
+        Path backupRoot = repository.getBaseDirectory().resolve("backup");
+        Path ownBackup = Files.createDirectories(backupRoot.resolve("parent-999"));
+        Path collidingSource = Files.createDirectories(backupRoot.resolve("parent-123"));
+        Path otherBackup = Files.createDirectories(backupRoot.resolve("parent-child-456"));
+        Path unrelatedBackup = Files.createDirectories(backupRoot.resolve("other-789"));
+        Path collidingBackup = Files.createDirectories(backupRoot.resolve("renamed-123"));
+
+        assertTrue(repository.renameInstance(parentId, renamedId));
+
+        assertFalse(Files.exists(ownBackup));
+        assertTrue(Files.isDirectory(backupRoot.resolve("renamed-999")));
+        assertTrue(Files.isDirectory(collidingSource));
+        assertTrue(Files.isDirectory(otherBackup));
+        assertTrue(Files.isDirectory(unrelatedBackup));
+        assertTrue(Files.isDirectory(collidingBackup));
     }
 
     /// Removes a registered instance through a one-shot draft.

@@ -439,6 +439,12 @@ public final class FileUtils {
         Files.walkFileTree(directory, new SimpleFileVisitor<>() {
             @Override
             public @NotNull FileVisitResult visitFile(@NotNull Path file, @NotNull BasicFileAttributes attrs) throws IOException {
+                // 只读文件（如 .git/objects）在 Windows 上无法直接删除，先清除只读属性。
+                try {
+                    Files.setAttribute(file, "dos:readonly", false);
+                } catch (IOException | RuntimeException ignored) {
+                    // 非 Windows 平台不支持该属性时直接走删除流程。
+                }
                 Files.delete(file);
                 return FileVisitResult.CONTINUE;
             }

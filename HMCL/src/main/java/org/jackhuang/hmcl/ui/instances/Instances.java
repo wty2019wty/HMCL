@@ -40,14 +40,19 @@ import org.jackhuang.hmcl.util.io.FileUtils;
 import org.jackhuang.hmcl.util.platform.OperatingSystem;
 import org.jackhuang.hmcl.util.platform.SystemInfo;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.Unmodifiable;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 import static org.jackhuang.hmcl.util.i18n.I18n.i18n;
 import static org.jackhuang.hmcl.util.logging.Logger.LOG;
@@ -289,6 +294,126 @@ public final class Instances {
         } catch (IOException e) {
             LOG.warning("Unable to clean game directory", e);
         }
+    }
+
+    /// Lists every modpack-update backup directory below a repository backup root, newest first.
+    ///
+    /// Backups whose owning instance was renamed or deleted keep their original directory name;
+    /// listing the whole backup root keeps such orphaned backups manageable.
+    ///
+    /// @param repository the repository whose backup root should be listed
+    /// @return every backup directory ordered newest first
+    /// @throws IOException if the backup root cannot be listed
+    public static @Unmodifiable List<Path> listAllModpackBackups(HMCLGameRepository repository) throws IOException {
+        Path backupRoot = repository.getBaseDirectory().resolve("backup");
+        if (!Files.isDirectory(backupRoot)) {
+            return List.of();
+        }
+        try (Stream<Path> stream = Files.list(backupRoot)) {
+            return stream
+                    .filter(Files::isDirectory)
+                    .sorted(Comparator.comparingLong((Path path) -> {
+                        try {
+                            return Files.getLastModifiedTime(path).toMillis();
+                        } catch (IOException e) {
+                            return 0L;
+                        }
+                    }).reversed())
+                    .toList();
+        }
+    }
+
+    /// Computes the total size of regular files below a backup directory for display.
+    public static long backupDirectorySize(Path directory) {
+        try (var stream = Files.walk(directory)) {
+            return stream.filter(Files::isRegularFile)
+                    .mapToLong(path -> FileUtils.size(path))
+                    .sum();
+        } catch (IOException e) {
+            return 0L;
+        }
+    }
+
+    /// One modpack update backup directory together with its total regular-file size.
+    ///
+    /// @param directory the backup directory
+    /// @param size      the total size in bytes of regular files below the directory
+    private record ModpackBackup(Path directory, long size) {
+    }
+
+    /// Lists supplied backup directories together with their sizes without blocking the caller thread.
+    ///
+    /// @param directories the backup directories to measure
+    /// @return the backups ordered as supplied with their computed sizes
+    private static @Unmodifiable List<ModpackBackup> listModpackBackupsWithSizes(@Unmodifiable List<Path> directories) {
+        List<ModpackBackup> backups = new ArrayList<>(directories.size());
+        for (Path directory : directories) {
+            backups.add(new ModpackBackup(directory, backupDirectorySize(directory)));
+        }
+        return List.copyOf(backups);
+    }
+
+    /// Lets the user pick every modpack-update backup of a repository and delete the selected ones.
+    ///
+    /// This repository-wide entry also covers backups whose owning instance was renamed before the
+    /// rename migration existed or was deleted in the meantime.
+    ///
+    /// @param repository the repository whose backups should be cleaned
+    public static void cleanAllModpackBackups(HMCLGameRepository repository) {
+        Task.supplyAsync(Schedulers.io(), () -> listModpackBackupsWithSizes(listAllModpackBackups(repository)))
+                .whenCompleteAsync(Schedulers.javafx(), (backups, exception) -> {
+                    if (exception != null) {
+                        LOG.warning("Unable to list modpack backups", exception);
+                        Controllers.dialog(i18n("message.failed"), i18n("message.error"), MessageDialogPane.MessageType.ERROR);
+                        return;
+                    }
+                    if (backups.isEmpty()) {
+                        Controllers.dialog(i18n("instance.manage.clean_backups.empty"), i18n("instance.manage.clean_backups"), MessageDialogPane.MessageType.INFO);
+                        return;
+                    }
+
+                    PromptDialogPane.Builder builder = new PromptDialogPane.Builder(
+                            i18n("instance.manage.clean_backups"),
+                            (questions, handler) -> {
+                                // questions[0] 是提示项，其余依次对应 backups。
+                                List<Path> selected = new ArrayList<>();
+                                for (int i = 1; i < questions.size(); i++) {
+                                    if (Boolean.TRUE.equals(questions.get(i).getValue())) {
+                                        selected.add(backups.get(i - 1).directory());
+                                    }
+                                }
+                                if (selected.isEmpty()) {
+                                    handler.resolve();
+                                    return;
+                                }
+                                Task.supplyAsync(Schedulers.io(), () -> {
+                                            List<Path> failed = new ArrayList<>();
+                                            for (Path backup : selected) {
+                                                try {
+                                                    FileUtils.deleteDirectory(backup);
+                                                } catch (IOException e) {
+                                                    failed.add(backup);
+                                                    LOG.warning("Failed to delete modpack backup " + backup, e);
+                                                }
+                                            }
+                                            return failed;
+                                        })
+                                        .whenCompleteAsync(Schedulers.javafx(), (failed, failure) -> {
+                                            if (failure != null || !failed.isEmpty()) {
+                                                handler.reject(i18n("instance.manage.clean_backups.failed") + "\n" + String.join(",\n", failed.stream().map(FileUtils::getName).toList()));
+                                            } else {
+                                                handler.resolve();
+                                            }
+                                        }).start();
+                            });
+                    builder.addQuestion(new PromptDialogPane.Builder.HintQuestion(i18n("instance.manage.clean_backups.hint")));
+                    for (ModpackBackup backup : backups) {
+                        String label = FileUtils.getName(backup.directory())
+                                + " (" + FileUtils.parseFileSize(backup.size()) + ")";
+                        builder.addQuestion(new PromptDialogPane.Builder.BooleanQuestion(label, false));
+                    }
+                    Controllers.prompt(builder);
+                }).start();
     }
 
     @SafeVarargs

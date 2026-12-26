@@ -2,17 +2,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH AdditionRef-HMCL
 package org.jackhuang.hmcl.game;
 
+import com.google.gson.JsonObject;
 import org.jackhuang.hmcl.util.gson.JsonUtils;
 import org.jackhuang.hmcl.util.io.FileUtils;
 import org.jetbrains.annotations.NotNullByDefault;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import static java.nio.file.StandardOpenOption.CREATE;
+import static java.nio.file.StandardOpenOption.WRITE;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -32,6 +41,21 @@ import static org.jackhuang.hmcl.util.logging.Logger.LOG;
 /// cache writes are outside the rollback boundary. Instances of this class are not thread-safe.
 @NotNullByDefault
 public final class DefaultGameRepositoryDraft implements GameRepositoryDraft {
+
+    /// Journal file inside a rollback directory recording operations needed to undo an interrupted commit.
+    private static final String JOURNAL_FILE_NAME = "operations.jsonl";
+
+    /// Marker file indicating that every filesystem change of the commit completed before publication.
+    private static final String COMMITTED_MARKER_FILE_NAME = "committed";
+
+    /// Journal entry type for a created or replaced file.
+    private static final String JOURNAL_TYPE_FILE = "file";
+
+    /// Journal entry type for an instance root moved aside for removal.
+    private static final String JOURNAL_TYPE_REMOVED = "removed";
+
+    /// File inside the rollback parent directory used to coordinate cleanup across processes.
+    private static final String LOCK_FILE_NAME = ".cleanup.lock";
 
     /// Repository whose published snapshot will be replaced on commit.
     private final DefaultGameRepository repository;
@@ -258,6 +282,9 @@ public final class DefaultGameRepositoryDraft implements GameRepositoryDraft {
                     }
                     applyManifest(id, manifest, currentRollbackDirectory, appliedFiles);
                 }
+                // Mark the filesystem changes complete before publication so a later cleanup can
+                // distinguish a completed commit from an interrupted one that must be rolled back.
+                markRollbackCommitted(currentRollbackDirectory);
             }
 
             repository.publishDraftSnapshot(this, committedSnapshot);
@@ -292,6 +319,10 @@ public final class DefaultGameRepositoryDraft implements GameRepositoryDraft {
             List<RenameOperation> reversed = new ArrayList<>(appliedRenames);
             Collections.reverse(reversed);
             for (RenameOperation rename : reversed) {
+                DefaultGameRepository.moveInstanceBackups(
+                        baseSnapshot.getLayout().getBaseDirectory(),
+                        rename.to(),
+                        rename.from());
                 try {
                     DefaultGameRepository.moveInstanceFiles(
                             baseSnapshot.getLayout().getBaseDirectory(),
@@ -466,13 +497,280 @@ public final class DefaultGameRepositoryDraft implements GameRepositoryDraft {
     /// @return the new rollback directory
     /// @throws IOException if the directory cannot be created
     private Path createRollbackDirectory() throws IOException {
-        Path parent = baseSnapshot.getLayout().getBaseDirectory()
-                .toAbsolutePath()
+        Path parent = getRollbackParent(baseSnapshot.getLayout().getBaseDirectory());
+        Files.createDirectories(parent);
+        return Files.createTempDirectory(parent, "commit-");
+    }
+
+    /// Returns the parent directory that holds commit rollback directories.
+    static Path getRollbackParent(Path baseDirectory) {
+        return baseDirectory.toAbsolutePath()
                 .normalize()
                 .resolve(".hmcl")
                 .resolve("repository-drafts");
-        Files.createDirectories(parent);
-        return Files.createTempDirectory(parent, "commit-");
+    }
+
+    /// Cleans rollback directories left in the repository.
+    ///
+    /// Completed commits and empty rollback directories are deleted. Uncommitted commits recorded
+    /// with a journal are rolled back first so interrupted removals or file replacements do not
+    /// lose data. Non-empty directories without a journal are preserved and logged because their
+    /// original targets cannot be determined safely.
+    ///
+    /// Must only be called while no draft is active in this process. The whole scan-and-clean
+    /// sequence additionally runs under a process-level file lock inside the rollback parent
+    /// directory, so concurrent cleanup by another process or repository instance sharing the
+    /// same base directory is serialized and a directory whose commit is still in flight in
+    /// another process is left alone. Failures are logged and never thrown.
+    ///
+    /// @param baseDirectory the repository base directory
+    static void cleanupStaleRollbackDirectories(Path baseDirectory) {
+        Path parent = getRollbackParent(baseDirectory);
+        if (!Files.isDirectory(parent)) {
+            return;
+        }
+
+        // Serialize the scan-clean-delete sequence against other processes sharing this base
+        // directory: without it, two cleaners could both observe an in-flight commit directory
+        // (or the still-empty parent) and one could delete the other's rollback data or the
+        // parent directory while the other is still working.
+        Path lockFile = parent.resolve(LOCK_FILE_NAME);
+        try (FileChannel channel = FileChannel.open(lockFile, CREATE, WRITE);
+             FileLock lock = acquireCleanupLock(channel)) {
+            if (lock == null) {
+                LOG.warning("Skipping rollback cleanup because another process is cleaning " + parent);
+                return;
+            }
+
+            try (var stream = Files.list(parent)) {
+                stream.filter(path -> Files.isDirectory(path)
+                                && path.getFileName().toString().startsWith("commit-"))
+                        .toList()
+                        .forEach(DefaultGameRepositoryDraft::cleanupRollbackDirectory);
+            } catch (IOException e) {
+                LOG.warning("Failed to clean stale rollback directories in " + parent, e);
+            }
+
+            try {
+                Files.delete(parent);
+            } catch (IOException ignored) {
+                // Parent is kept when it is not empty (for example it still holds the lock file).
+            }
+        } catch (IOException e) {
+            LOG.warning("Failed to clean stale rollback directories in " + parent, e);
+        }
+    }
+
+    /// Tries to acquire the cleanup lock without blocking.
+    ///
+    /// @param channel the channel of the lock file
+    /// @return the acquired lock, or `null` when another process holds it or it cannot be acquired
+    private static @Nullable FileLock acquireCleanupLock(FileChannel channel) {
+        try {
+            return channel.tryLock();
+        } catch (OverlappingFileLockException | IOException e) {
+            // Another process (OverlappingFileLockException) or an unsupported file system
+            // (IOException) holds the lock; leave the rollback directories untouched.
+            return null;
+        }
+    }
+
+    /// Cleans one rollback directory by deleting committed data or rolling back interrupted changes.
+    ///
+    /// @param rollbackDirectory the rollback directory to clean
+    private static void cleanupRollbackDirectory(Path rollbackDirectory) {
+        if (Files.exists(rollbackDirectory.resolve(COMMITTED_MARKER_FILE_NAME))) {
+            deleteRollbackDirectory(rollbackDirectory);
+            return;
+        }
+
+        Path journalFile = rollbackDirectory.resolve(JOURNAL_FILE_NAME);
+        if (Files.isRegularFile(journalFile)) {
+            if (!recoverRollbackDirectory(rollbackDirectory, journalFile)) {
+                LOG.warning("Keeping rollback directory because recovery failed: " + rollbackDirectory);
+                return;
+            }
+            deleteRollbackDirectory(rollbackDirectory);
+            return;
+        }
+
+        if (isEmptyDirectoryTree(rollbackDirectory)) {
+            deleteRollbackDirectory(rollbackDirectory);
+            return;
+        }
+        LOG.warning("Keeping unrecognized non-empty rollback directory without journal: " + rollbackDirectory);
+    }
+
+    /// Deletes a rollback directory and logs failures without throwing.
+    ///
+    /// @param rollbackDirectory the directory to delete
+    private static void deleteRollbackDirectory(Path rollbackDirectory) {
+        try {
+            FileUtils.deleteDirectory(rollbackDirectory);
+        } catch (IOException e) {
+            LOG.warning("Failed to remove rollback directory " + rollbackDirectory, e);
+        }
+    }
+
+    /// Returns whether the directory tree contains no regular files or symbolic links.
+    ///
+    /// @param directory the directory tree to inspect
+    /// @return whether only directories are present
+    private static boolean isEmptyDirectoryTree(Path directory) {
+        try (var stream = Files.walk(directory)) {
+            return stream.allMatch(Files::isDirectory);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /// Rolls back operations recorded in a rollback journal.
+    ///
+    /// @param rollbackDirectory the rollback directory being recovered
+    /// @param journalFile       the journal file listing interrupted operations
+    /// @return whether every recorded operation was recovered or already rolled back
+    private static boolean recoverRollbackDirectory(Path rollbackDirectory, Path journalFile) {
+        List<RollbackEntry> entries = new ArrayList<>();
+        try {
+            for (String line : Files.readAllLines(journalFile, StandardCharsets.UTF_8)) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                JsonObject object = JsonUtils.GSON.fromJson(line, JsonObject.class);
+                if (object == null
+                        || !object.has("type")
+                        || !object.has("target")
+                        || !object.has("targetExisted")) {
+                    LOG.warning("Malformed rollback journal entry in " + journalFile + ": " + line);
+                    return false;
+                }
+                @Nullable String stored = object.has("stored") && !object.get("stored").isJsonNull()
+                        ? object.get("stored").getAsString()
+                        : null;
+                entries.add(new RollbackEntry(
+                        object.get("type").getAsString(),
+                        object.get("target").getAsString(),
+                        stored,
+                        object.get("targetExisted").getAsBoolean()));
+            }
+        } catch (IOException | RuntimeException e) {
+            LOG.warning("Failed to read rollback journal " + journalFile, e);
+            return false;
+        }
+
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            if (!recoverRollbackEntry(rollbackDirectory, entries.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Recovers one journaled operation.
+    ///
+    /// @param rollbackDirectory the rollback directory being recovered
+    /// @param entry             the journal entry to recover
+    /// @return whether the operation was recovered or had not been applied yet
+    private static boolean recoverRollbackEntry(Path rollbackDirectory, RollbackEntry entry) {
+        Path target = Path.of(entry.target());
+        try {
+            return switch (entry.type()) {
+                case JOURNAL_TYPE_REMOVED -> {
+                    if (entry.stored() == null) {
+                        LOG.warning("Rollback entry for removed root is missing stored path in " + rollbackDirectory);
+                        yield false;
+                    }
+                    Path stored = Path.of(entry.stored());
+                    if (Files.exists(stored)) {
+                        if (Files.exists(target)) {
+                            LOG.warning("Cannot restore removed instance root because target exists: " + target);
+                            yield false;
+                        }
+                        createParentDirectories(target);
+                        moveReplacing(stored, target);
+                    }
+                    yield true;
+                }
+                case JOURNAL_TYPE_FILE -> {
+                    if (entry.stored() != null) {
+                        Path stored = Path.of(entry.stored());
+                        if (Files.exists(stored)) {
+                            createParentDirectories(target);
+                            moveReplacing(stored, target);
+                        }
+                        yield true;
+                    }
+                    if (entry.targetExisted()) {
+                        LOG.warning("Rollback entry for existing file is missing stored path in " + rollbackDirectory);
+                        yield false;
+                    }
+                    Files.deleteIfExists(target);
+                    yield true;
+                }
+                default -> {
+                    LOG.warning("Unknown rollback journal entry type " + entry.type() + " in " + rollbackDirectory);
+                    yield false;
+                }
+            };
+        } catch (IOException | RuntimeException e) {
+            LOG.warning("Failed to recover rollback entry for " + target, e);
+            return false;
+        }
+    }
+
+    /// Creates the parent directories of a recovered file target when needed.
+    ///
+    /// @param target the file or directory target
+    /// @throws IOException if the parent directories cannot be created
+    private static void createParentDirectories(Path target) throws IOException {
+        @Nullable Path parent = target.toAbsolutePath().normalize().getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+    }
+
+    /// Appends one operation to the rollback journal before the operation is applied.
+    ///
+    /// @param rollbackDirectory the rollback directory receiving the journal entry
+    /// @param type              the operation type
+    /// @param target            the permanent path being changed
+    /// @param stored            the rollback copy path, or `null` when no existing file was moved
+    /// @param targetExisted     whether the target existed before the operation
+    /// @throws IOException if the journal cannot be updated
+    private static void appendJournalEntry(
+            Path rollbackDirectory,
+            String type,
+            Path target,
+            @Nullable Path stored,
+            boolean targetExisted) throws IOException {
+        JsonObject entry = new JsonObject();
+        entry.addProperty("type", type);
+        entry.addProperty("target", target.toAbsolutePath().normalize().toString());
+        if (stored != null) {
+            entry.addProperty("stored", stored.toAbsolutePath().normalize().toString());
+        }
+        entry.addProperty("targetExisted", targetExisted);
+        Files.writeString(
+                rollbackDirectory.resolve(JOURNAL_FILE_NAME),
+                JsonUtils.UGLY_GSON.toJson(entry) + "\n",
+                StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.APPEND,
+                StandardOpenOption.SYNC);
+    }
+
+    /// Marks a rollback directory as belonging to a completed commit.
+    ///
+    /// @param rollbackDirectory the rollback directory to mark
+    /// @throws IOException if the marker cannot be written
+    private static void markRollbackCommitted(Path rollbackDirectory) throws IOException {
+        Files.writeString(
+                rollbackDirectory.resolve(COMMITTED_MARKER_FILE_NAME),
+                "",
+                StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.SYNC);
     }
 
     /// Applies one instance directory rename.
@@ -491,6 +789,10 @@ public final class DefaultGameRepositoryDraft implements GameRepositoryDraft {
         }
 
         DefaultGameRepository.moveInstanceFiles(
+                baseSnapshot.getLayout().getBaseDirectory(),
+                rename.from(),
+                rename.to());
+        DefaultGameRepository.moveInstanceBackups(
                 baseSnapshot.getLayout().getBaseDirectory(),
                 rename.from(),
                 rename.to());
@@ -516,6 +818,7 @@ public final class DefaultGameRepositoryDraft implements GameRepositoryDraft {
         Files.createDirectories(removals);
         Path rollbackRoot = Files.createTempDirectory(removals, "instance-");
         Files.delete(rollbackRoot);
+        appendJournalEntry(rollbackDirectory, JOURNAL_TYPE_REMOVED, root, rollbackRoot, false);
         moveReplacing(root, rollbackRoot);
         removed.add(new RemovedRoot(root, rollbackRoot));
     }
@@ -537,7 +840,7 @@ public final class DefaultGameRepositoryDraft implements GameRepositoryDraft {
         validateInstanceFileTarget(id, target, "Manifest");
 
         Files.createDirectories(target.getParent());
-        @Nullable Path backup = backupFile(target, rollbackDirectory, "manifest-", ".json");
+        @Nullable Path backup = prepareBackup(target, rollbackDirectory, "manifest-", ".json");
         applied.add(new AppliedFile(target, backup));
         Files.writeString(target, json);
     }
@@ -561,33 +864,39 @@ public final class DefaultGameRepositoryDraft implements GameRepositoryDraft {
 
         Path target = getPrimaryJarTarget(id);
         Files.createDirectories(target.getParent());
-        @Nullable Path backup = backupFile(target, rollbackDirectory, "jar-", ".jar");
+        @Nullable Path backup = prepareBackup(target, rollbackDirectory, "jar-", ".jar");
         applied.add(new AppliedFile(target, backup));
         Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING);
     }
 
-    /// Moves an existing target into rollback storage.
+    /// Journals and prepares the rollback copy of an existing target.
+    ///
+    /// The journal entry is written before the target is moved so an interrupted commit can be
+    /// rolled back by [#cleanupStaleRollbackDirectories(Path)].
     ///
     /// @param target            the file about to be replaced
     /// @param rollbackDirectory the directory holding rollback files
     /// @param prefix            the backup file prefix
     /// @param suffix            the backup file suffix
     /// @return the backup path, or `null` when the target did not exist
-    /// @throws IOException if the target cannot be backed up
-    private static @Nullable Path backupFile(
+    /// @throws IOException if the journal cannot be updated or the target cannot be moved aside
+    private static @Nullable Path prepareBackup(
             Path target,
             Path rollbackDirectory,
             String prefix,
             String suffix) throws IOException {
-        if (Files.notExists(target)) {
-            return null;
+        boolean targetExisted = !Files.notExists(target);
+        @Nullable Path backup = null;
+        if (targetExisted) {
+            Path backups = rollbackDirectory.resolve("backups");
+            Files.createDirectories(backups);
+            backup = Files.createTempFile(backups, prefix, suffix);
+            Files.delete(backup);
         }
-
-        Path backups = rollbackDirectory.resolve("backups");
-        Files.createDirectories(backups);
-        Path backup = Files.createTempFile(backups, prefix, suffix);
-        Files.delete(backup);
-        moveReplacing(target, backup);
+        appendJournalEntry(rollbackDirectory, JOURNAL_TYPE_FILE, target, backup, targetExisted);
+        if (backup != null) {
+            moveReplacing(target, backup);
+        }
         return backup;
     }
 
@@ -722,6 +1031,19 @@ public final class DefaultGameRepositoryDraft implements GameRepositoryDraft {
     private record AppliedFile(
             Path targetFile,
             @Nullable Path backupFile) {
+    }
+
+    /// One operation recorded in a rollback journal.
+    ///
+    /// @param type          the operation type
+    /// @param target        the permanent path changed by the operation
+    /// @param stored        the rollback copy path, or `null` when no existing file was moved
+    /// @param targetExisted whether the target existed before the operation
+    private record RollbackEntry(
+            String type,
+            String target,
+            @Nullable String stored,
+            boolean targetExisted) {
     }
 
     /// Records an instance rename requested by the draft.

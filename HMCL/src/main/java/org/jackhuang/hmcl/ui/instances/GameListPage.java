@@ -212,7 +212,7 @@ public class GameListPage extends DecoratorAnimatedPage implements DecoratorPage
 
                 searchBar.getChildren().setAll(searchField, closeSearchBar);
 
-                toolbarNormal.getChildren().setAll(createToolbarButton(i18n("button.refresh"), SVG.REFRESH, this::refreshList), createToolbarButton(i18n("install.new_game"), SVG.DOWNLOAD, Instances::addNewGame), createToolbarButton(i18n("install.modpack"), SVG.PACKAGE2, Instances::importModpack), createToolbarButton(i18n("search"), SVG.SEARCH, () -> changeToolbar(searchBar)));
+                toolbarNormal.getChildren().setAll(createToolbarButton(i18n("button.refresh"), SVG.REFRESH, this::refreshList), createToolbarButton(i18n("install.new_game"), SVG.DOWNLOAD, Instances::addNewGame), createToolbarButton(i18n("install.modpack"), SVG.PACKAGE2, Instances::importModpack), createToolbarButton(i18n("instance.manage.clean_backups.all"), SVG.DELETE_FOREVER, () -> Instances.cleanAllModpackBackups(GameDirectoryManager.getSelectedRepository())), createToolbarButton(i18n("search"), SVG.SEARCH, () -> changeToolbar(searchBar)));
 
                 toolbarPane.setContent(toolbarNormal, ContainerAnimations.FADE);
 
