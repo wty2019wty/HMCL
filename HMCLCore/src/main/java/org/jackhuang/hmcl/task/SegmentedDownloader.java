@@ -88,6 +88,23 @@ final class SegmentedDownloader {
     /// 重试的间隔：第一次立即（如 IDM）；之后这个延迟翻倍，封顶 30 秒。
     static final long RETRY_DELAY_MILLIS = 1000;
 
+    /// shed 的宽限（MDM 的 `SHED_GRACE`）：网络上不足这么久、或磁盘刚刚定速，
+    /// 都不 shed —— 刚重连的连接需要时间证明自己不慢。
+    static final long SHED_GRACE_NANOS = 2_000_000_000L;
+    /// shed 的比例（MDM 的 `SHED_RATIO`）：慢于标杆 1/`SHED_RATIO` 的连接重连。
+    static final int SHED_RATIO = 4;
+    /// 速度检查的节奏（MDM receive 里的 500 ms）。
+    static final long SHED_CHECK_NANOS = 500_000_000L;
+    /// 标杆的最低条件（MDM 的 `yardstick`）：至少收这么多字节、跑这么久，
+    /// 它才"说得清"一条连接能做到什么。
+    static final long YARDSTICK_BYTES = 256 * 1024;
+    static final long YARDSTICK_NANOS = 100_000_000L;
+    /// 链接窗口（MDM 的 `LINK_WINDOW`）：所有连接收到的总量按这个时长取最佳。
+    static final long LINK_WINDOW_NANOS = 1_000_000_000L;
+    /// 磁盘定速的门槛（MDM 的 `DISK_HELD`）：为磁盘站这么久以上算"磁盘在定速"，
+    /// 此时的慢不是网络的慢。
+    static final long DISK_HELD_NANOS = 50_000_000L;
+
     /// 服务器对 Range 的答案显示出的能力。
     static final int RANGES_UNKNOWN = 0;
     static final int RANGES_YES = 1;
@@ -100,6 +117,14 @@ final class SegmentedDownloader {
     private static final boolean DEBUG = System.getProperty("hmcl.segment.debug") != null
             || System.getenv("HMCL_SEGMENT_DEBUG") != null;
 
+    /// 调试日志里相对时刻的起点（构造时）。
+    private final long debugT0 = System.nanoTime();
+
+    /// 调试输出：相对 [debugT0] 的毫秒数。
+    private long debugMillis() {
+        return (System.nanoTime() - debugT0) / 1_000_000;
+    }
+
     /// 返回 `size` 字节的文件起步用多少条连接。
     static int connectionsFor(long size) {
         return (int) MathUtils.clamp(size / INITIAL_PIECE, 1, MAX_CONNECTIONS);
@@ -107,6 +132,11 @@ final class SegmentedDownloader {
 
     /// 服务器无视 Range：整份文件只能由从 0 开始流的那条连接携带。
     private static final class NoRangesException extends IOException {
+    }
+
+    /// 连接太慢（慢于标杆的 1/`SHED_RATIO`）：重连去找更好的位置
+    /// （MDM 的 `Error::SlowConnection`）—— 不算失败。
+    private static final class SlowConnectionException extends IOException {
     }
 
     private final TaskExecutionContext execution;
@@ -126,6 +156,18 @@ final class SegmentedDownloader {
     private final AtomicLong received = new AtomicLong();
     /// 从响应里学出的 Range 能力。
     private final AtomicInteger ranges = new AtomicInteger(RANGES_UNKNOWN);
+    /// 一条连接保持过的最高速度（字节/秒）：shed 的标杆（MDM 的 `Shared::best_speed`）。
+    private final AtomicLong bestSpeed = new AtomicLong();
+    /// 链接窗口速度（[noteLink]）的状态；[linkLock] 保护 link 三个字段。
+    private final Object linkLock = new Object();
+    /// 窗口起点（纳秒）；-1 表示还没开始。
+    private long linkSince = -1;
+    /// 窗口起点时的累计接收字节。
+    private long linkThen = 0;
+    /// 窗口里所有连接一起收得最好的速度（字节/秒）。
+    private long linkBest = 0;
+    /// 连接为磁盘站着的时刻（纳秒）；-1 表示没有。[SHED_GRACE] 内算"磁盘在定速"。
+    private volatile long diskHeldAt = -1;
     /// 写盘任务与 worker 共用的 I/O 执行器。
     private final ExecutorService writers = Schedulers.io();
 
@@ -241,7 +283,7 @@ final class SegmentedDownloader {
 
                 @Nullable Long end;
                 if (DEBUG)
-                    System.out.printf("ASSIGN id=%d from=%d to=%d written=%d%n", id, assignment.from(), assignment.to(), assignment.written());
+                    System.out.printf("ASSIGN t=%d id=%d from=%d to=%d written=%d%n", debugMillis(), id, assignment.from(), assignment.to(), assignment.written());
                 try {
                     end = receiveSegment(id, assignment, body);
                 } catch (NoRangesException e) {
@@ -249,6 +291,10 @@ final class SegmentedDownloader {
                     if (planner.makeSingle(0) || planner.holds(0))
                         return; // 退休：0 号连接能把文件拿回去
                     throw e;
+                } catch (SlowConnectionException e) {
+                    // shed：立刻重连去找更好的位置（不算失败）。
+                    planner.release(id);
+                    continue;
                 } catch (IOException | RuntimeException e) {
                     planner.release(id);
                     if (execution.isCancelled())
@@ -341,7 +387,9 @@ final class SegmentedDownloader {
             }
         }
 
-        SegmentWriter writer = new SegmentWriter(id, from);
+        Pace pace = new Pace();
+        long lastShedCheck = pace.started;
+        SegmentWriter writer = new SegmentWriter(id, from, pace);
         byte[] buffer = new byte[READ_BUFFER];
         try {
             while (true) {
@@ -357,10 +405,13 @@ final class SegmentedDownloader {
                     // 相对静默检查：等磁盘的时间不算静默（diskWait 已排除）。
                     if (writer.pending() > 0) {
                         @Nullable Long end = writer.step();
-                        if (end != null)
+                        if (end != null) {
+                            noteBest(pace);
+                            consumed = reuseAtEnd(in, end, to, buffer);
                             return end;
+                        }
                     }
-                    if (planner.stalled(id)) {
+                    if (!diskSetsThePace() && planner.stalled(id)) {
                         // 这条连接太慢了：重连（不是失败）。
                         return writer.finish();
                     }
@@ -371,8 +422,10 @@ final class SegmentedDownloader {
                     consumed = true;
                     // 流结束：段没写完就重试。
                     @Nullable Long end = writer.finish();
-                    if (end != null)
+                    if (end != null) {
+                        noteBest(pace);
                         return end;
+                    }
                     throw new IOException("Connection closed before the segment was complete");
                 }
 
@@ -380,7 +433,7 @@ final class SegmentedDownloader {
                 long at = writer.next();
                 Claim claim = planner.claim(id, at, want);
                 if (DEBUG)
-                    System.out.printf("CLAIM id=%d at=%d want=%d %s%n", id, at, want, claim);
+                    System.out.printf("CLAIM t=%d id=%d at=%d want=%d %s%n", debugMillis(), id, at, want, claim);
                 if (claim instanceof Claim.Lost) {
                     // 段被别的连接夺走了。
                     writer.finish();
@@ -394,7 +447,7 @@ final class SegmentedDownloader {
                 while (keepReading && n < want && planner.absorbNext(id)) {
                     Claim more = planner.claim(id, at + n, want - n);
                     if (DEBUG)
-                        System.out.printf("ABSORB id=%d at=%d more=%s%n", id, at + n, more);
+                        System.out.printf("ABSORB t=%d id=%d at=%d more=%s%n", debugMillis(), id, at + n, more);
                     if (more instanceof Claim.Granted granted)
                         n += granted.count();
                     else
@@ -404,18 +457,38 @@ final class SegmentedDownloader {
                 boolean full = room != null && room == 0 && !(keepReading && planner.absorbNext(id));
 
                 writer.push(buffer, 0, (int) n);
+                pace.received += n;
+
+                // 每 500 ms 检查一次：记住最好的速度；太慢的连接 shed 掉（MDM receive）。
+                long now = System.nanoTime();
+                if (now - lastShedCheck >= SHED_CHECK_NANOS) {
+                    lastShedCheck = now;
+                    noteBest(pace);
+                    if (shouldShed(id, pace, writer.next())) {
+                        if (DEBUG)
+                            System.out.printf("SHED t=%d id=%d speed=%.1f KB/s%n", debugMillis(), id, pace.netSpeed() / 1024);
+                        writer.finish();
+                        throw new SlowConnectionException();
+                    }
+                }
 
                 if (full) {
                     // 到了段边界：持有的全部写盘，段完成。
                     @Nullable Long end = writer.finish();
-                    if (end != null)
+                    if (end != null) {
+                        noteBest(pace);
+                        consumed = reuseAtEnd(in, end, to, buffer);
                         return end;
+                    }
                     continue;
                 }
 
                 @Nullable Long end = writer.step();
-                if (end != null)
+                if (end != null) {
+                    noteBest(pace);
+                    consumed = reuseAtEnd(in, end, to, buffer);
                     return end;
+                }
             }
         } finally {
             IOUtils.closeQuietly(in);
@@ -423,6 +496,23 @@ final class SegmentedDownloader {
                 closeConnection(conn);
             // consumed 时流已读完：连接回到 keep-alive 缓存，段之间复用 socket
             // 和 TLS 会话。
+        }
+    }
+
+    /// 段在请求的末尾完成（没有被别的连接拆短）时，把流再读一次：到达 EOF，
+    /// 连接才回到 keep-alive 缓存，下一段复用它（MDM 的 `Body::done`：读一个
+    /// chunk 看是否到了结尾）。段被拆短时响应还有字节在途，连接关掉 —— 同 MDM。
+    /// 探测连接携带整份文件，它的段提前结束：这一次读到的是正文而不是 EOF，
+    /// 同样关掉。
+    ///
+    /// @return 流是否已读到 EOF（连接可否复用）
+    private static boolean reuseAtEnd(InputStream in, long end, long to, byte[] buffer) {
+        if (end != to)
+            return false;
+        try {
+            return in.read(buffer) < 0;
+        } catch (IOException e) {
+            return false;
         }
     }
 
@@ -489,6 +579,112 @@ final class SegmentedDownloader {
         conn.disconnect();
     }
 
+    /// 一条连接本次接收的速度记录（移植自 MDM 的 `Pace`）：shed 的依据。
+    /// 等磁盘的时间（[onDisk]）从网络时间里去掉 —— 为磁盘站着的连接读到的是
+    /// 系统替它攒下的字节，burst 式地高，那不是链接的速度。
+    private final class Pace {
+        /// 这次接收开始的时刻（纳秒）。
+        final long started;
+        /// 收到的字节。
+        long received;
+        /// 为磁盘站着的总时长（纳秒）：那时它没在读网络。
+        long onDisk;
+
+        Pace() {
+            this.started = System.nanoTime();
+        }
+
+        /// 为磁盘站了 [d] 纳秒：[DISK_HELD] 以上告诉所有人磁盘在定速。
+        void waited(long d) {
+            onDisk += d;
+            if (d >= DISK_HELD_NANOS)
+                diskHeldAt = System.nanoTime();
+        }
+
+        /// 读网络的时间（纳秒）。
+        long onNet() {
+            return Math.max(0, System.nanoTime() - started - onDisk);
+        }
+
+        /// 读网络的速度（字节/秒）：一秒都没读网络时为最大值（没有比它更慢的）。
+        double netSpeed() {
+            long on = onNet();
+            return on > 0 ? received / (on / 1_000_000_000.0) : Double.MAX_VALUE;
+        }
+    }
+
+    /// 记住一条连接保持过的最高速度，并量链接的窗口速度（MDM 的 `note_best`）。
+    private void noteBest(Pace pace) {
+        long elapsed = System.nanoTime() - pace.started;
+        if (pace.received >= YARDSTICK_BYTES && elapsed >= YARDSTICK_NANOS) {
+            long speed = (long) (pace.received / (elapsed / 1_000_000_000.0));
+            bestSpeed.accumulateAndGet(speed, Math::max);
+        }
+        noteLink();
+    }
+
+    /// 链接的窗口速度（MDM 的 `note_link`）：[LINK_WINDOW] 里所有连接收到的
+    /// 总量取最佳；为磁盘站着的窗口和紧跟其后的窗口不算（磁盘放开时字节
+    ///  burst 式地进来，比链接还快）。
+    private void noteLink() {
+        long now = System.nanoTime();
+        long total = received.get();
+        synchronized (linkLock) {
+            if (linkSince < 0) {
+                linkSince = now;
+                linkThen = total;
+                return;
+            }
+            long took = now - linkSince;
+            if (took < LINK_WINDOW_NANOS)
+                return;
+            long held = diskHeldAt;
+            boolean disk = held > 0 && now - held < took + LINK_WINDOW_NANOS;
+            if (!disk)
+                linkBest = Math.max(linkBest, (long) ((total - linkThen) / (took / 1_000_000_000.0)));
+            linkSince = now;
+            linkThen = total;
+        }
+    }
+
+    /// shed 的门槛（MDM 的 `shed_bar`）：单连接能做到的最高速度，但也不超过
+    /// 链接最佳速度分给接收连接的份额 —— 否则第一个连接独占总带宽时，
+    /// 加入的连接全被当成慢的，一起被 shed（MDM #896）。
+    private static long shedBar(long one, long link, int receiving) {
+        if (link == 0)
+            return one;
+        return Math.min(one, Math.max(link, one) / Math.max(1, receiving));
+    }
+
+    /// 链接窗口的最佳速度快照。
+    private long linkBestSnapshot() {
+        synchronized (linkLock) {
+            return linkBest;
+        }
+    }
+
+    /// 磁盘是不是在定速（MDM 的 `disk_sets_the_pace`）：[SHED_GRACE] 内有连接
+    /// 为磁盘站着。此时的慢是磁盘的，重连也只会等同一块磁盘。
+    private boolean diskSetsThePace() {
+        long held = diskHeldAt;
+        return held > 0 && System.nanoTime() - held < SHED_GRACE_NANOS;
+    }
+
+    /// 连接 `id` 该不该重连（MDM 的 `should_shed`/`too_slow`）：网络上已经
+    /// [SHED_GRACE]、不是磁盘定速、慢于门槛的 1/`SHED_RATIO`、且按自己的
+    /// 速度还剩 2 秒以上的活。
+    private boolean shouldShed(int id, Pace pace, long at) {
+        long held = diskHeldAt;
+        if (pace.onNet() < SHED_GRACE_NANOS
+                || (held > 0 && System.nanoTime() - held < SHED_GRACE_NANOS))
+            return false;
+        @Nullable Long room = planner.room(id, at);
+        long left = room != null ? room : 0;
+        double speed = pace.netSpeed();
+        long bar = shedBar(bestSpeed.get(), linkBestSnapshot(), planner.receivingWorkers());
+        return speed * SHED_RATIO < bar && (double) left / Math.max(speed, 1.0) > 2.0;
+    }
+
     /// 一个连接已收到、在去磁盘途中的字节（移植自 MDM 的 Writer）：已写入并提交
     /// 到 [pos]，然后是磁盘正在写的那次（一次一个，按顺序），然后是排在内存里
     /// 的批（[queue]），最后是 [buf]，正在填充的批。
@@ -499,6 +695,8 @@ final class SegmentedDownloader {
     private final class SegmentWriter {
         /// 这个写入器属于哪个 worker。
         private final int id;
+        /// 这个写入器所属接收的速度记录：等磁盘的时长记到它身上。
+        private final Pace pace;
         /// 已写到磁盘的字节（提交流位）。
         private long pos;
         /// 排在内存里等待的批。
@@ -516,9 +714,10 @@ final class SegmentedDownloader {
         /// 正在写的那次携带的字节数。
         private long writingBytes;
 
-        SegmentWriter(int id, long from) {
+        SegmentWriter(int id, long from, Pace pace) {
             this.id = id;
             this.pos = from;
+            this.pace = pace;
             this.closedAt = planner.clock.getAsLong();
         }
 
@@ -578,11 +777,13 @@ final class SegmentedDownloader {
                 closeBatch();
             if (writing != null && inMemory() >= holdCap()) {
                 // 磁盘定速：等它，且不算这条连接的静默。
+                long began = System.nanoTime();
                 planner.diskWait(id, true);
                 try {
                     return awaitWriting();
                 } finally {
                     planner.diskWait(id, false);
+                    pace.waited(System.nanoTime() - began);
                 }
             }
             if (writing == null && !queue.isEmpty())
@@ -593,6 +794,7 @@ final class SegmentedDownloader {
         /// 把攒着的全部送进磁盘并等它写完（算作等磁盘的等待）。段完成时返回 end。
         @Nullable Long finish() throws IOException, InterruptedException {
             closeBatch();
+            long began = System.nanoTime();
             planner.diskWait(id, true);
             try {
                 @Nullable Long end = null;
@@ -608,6 +810,7 @@ final class SegmentedDownloader {
                 return end;
             } finally {
                 planner.diskWait(id, false);
+                pace.waited(System.nanoTime() - began);
             }
         }
 
@@ -629,7 +832,7 @@ final class SegmentedDownloader {
             writingBytes = n;
             long at = pos;
             if (DEBUG)
-                System.out.printf("SEND id=%d at=%d n=%d batches=%d pos0=%d%n", id, at, n, sending.size(), pos);
+                System.out.printf("SEND t=%d id=%d at=%d n=%d batches=%d pos0=%d%n", debugMillis(), id, at, n, sending.size(), pos);
             writing = writers.submit(() -> {
                 try {
                     long p = at;
@@ -669,7 +872,7 @@ final class SegmentedDownloader {
             FetchTask.updateDownloadSpeed(n);
             @Nullable Long end = planner.commit(id, pos);
             if (DEBUG)
-                System.out.printf("COMMIT id=%d pos=%d end=%s%n", id, pos, end);
+                System.out.printf("COMMIT t=%d id=%d pos=%d end=%s%n", debugMillis(), id, pos, end);
             synchronized (progressLock) {
                 progress.update(planner.downloaded(), size);
             }
