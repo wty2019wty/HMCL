@@ -41,9 +41,9 @@ public final class NetworkUtils {
     static {
         // 连接复用（keep-alive 缓存）默认每个目标只留 5 条空闲连接，不够分段
         // 下载在段之间复用 socket 和 TLS 会话用。尽早设置，KeepAliveCache
-        // 加载时读到的就是它。
+        // 加载时读到的就是它。与“下载连接数”设置的界限一致。
         if (System.getProperty("http.maxConnections") == null)
-            System.setProperty("http.maxConnections", "16");
+            System.setProperty("http.maxConnections", "1024");
     }
 
     private NetworkUtils() {

@@ -5,7 +5,7 @@ package org.jackhuang.hmcl.task;
 import com.sun.net.httpserver.HttpServer;
 import org.glavo.url.WebURL;
 import org.jackhuang.hmcl.download.DownloadCandidates;
-import org.jackhuang.hmcl.util.CacheRepository;
+import org.jackhuang.hmcl.download.CacheRepository;
 import org.jackhuang.hmcl.util.DigestUtils;
 import org.jackhuang.hmcl.util.io.CompressingUtils;
 import org.jetbrains.annotations.NotNullByDefault;
@@ -164,6 +164,35 @@ class SegmentedDownloadTest {
         // A valid zip proves every byte arrived at its position.
         try (java.nio.file.FileSystem fs = CompressingUtils.createReadOnlyZipFileSystem(destination)) {
             // test for zip format
+        }
+    }
+
+    /// 连接数按文件大小增长（每 [SegmentedDownloader.INITIAL_PIECE] 字节一条），
+    /// 上限是设置里的“下载连接数”（[SegmentedDownloader.setMaxConnections]），
+    /// 且被夹在 [1, [SegmentedDownloader.MAX_CONNECTIONS_LIMIT]] 之间。
+    @Test
+    void connectionsFollowSizeAndCap() {
+        int saved = SegmentedDownloader.maxConnections();
+        try {
+            assertEquals(8, saved, "the default matches misterdownloadmanager's");
+            assertEquals(1, SegmentedDownloader.connectionsFor(0));
+            assertEquals(1, SegmentedDownloader.connectionsFor(SegmentedDownloader.INITIAL_PIECE));
+            assertEquals(2, SegmentedDownloader.connectionsFor(2 * SegmentedDownloader.INITIAL_PIECE));
+            assertEquals(saved, SegmentedDownloader.connectionsFor(Long.MAX_VALUE));
+
+            SegmentedDownloader.setMaxConnections(16);
+            assertEquals(16, SegmentedDownloader.connectionsFor(Long.MAX_VALUE));
+            assertEquals(8, SegmentedDownloader.connectionsFor(8 * SegmentedDownloader.INITIAL_PIECE));
+
+            SegmentedDownloader.setMaxConnections(0);
+            assertEquals(1, SegmentedDownloader.maxConnections());
+            SegmentedDownloader.setMaxConnections(SegmentedDownloader.MAX_CONNECTIONS_LIMIT + 1);
+            assertEquals(SegmentedDownloader.MAX_CONNECTIONS_LIMIT, SegmentedDownloader.maxConnections());
+            // 界限 1024：输入框可以填到那么大，滑条只到 32（UI 的事）。
+            SegmentedDownloader.setMaxConnections(1024);
+            assertEquals(1024, SegmentedDownloader.maxConnections());
+        } finally {
+            SegmentedDownloader.setMaxConnections(saved);
         }
     }
 }

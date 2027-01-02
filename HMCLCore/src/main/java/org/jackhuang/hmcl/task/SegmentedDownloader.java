@@ -66,9 +66,26 @@ final class SegmentedDownloader {
     /// 下载的各个连接在磁盘取它们的写入时可在内存里持有的总量（[HOLD_BUDGET]）：
     /// 每个连接正在写的那次和正在填充的下一次，网络和磁盘都继续。
     static final long HOLD_BUDGET = 32 << 20;
-    /// 一个下载最多 offered 的连接数（IDM 的上限也是 8）。
-    static final int MAX_CONNECTIONS = 8;
-    /// 一个下载按每这个字节数一个连接起步（至多 [MAX_CONNECTIONS]）。
+    /// 一个下载最多 offered 的连接数上限：设置的界限是 1024（滑条只到 32，
+    /// 更大的值用输入框）。
+    static final int MAX_CONNECTIONS_LIMIT = 1024;
+    /// 默认连接数上限：misterdownloadmanager 的应用默认值。
+    static final int DEFAULT_MAX_CONNECTIONS = 8;
+    /// 当前连接数上限：设置里的“下载连接数”（[FetchTask.setMaxDownloadConnections]），
+    /// 默认 [DEFAULT_MAX_CONNECTIONS]。线路按连接整形时多一条连接多一份带宽。
+    private static final AtomicInteger maxConnections = new AtomicInteger(DEFAULT_MAX_CONNECTIONS);
+
+    /// 设置一个下载的连接数上限（[1, [MAX_CONNECTIONS_LIMIT]]）。
+    static void setMaxConnections(int n) {
+        maxConnections.set(MathUtils.clamp(n, 1, MAX_CONNECTIONS_LIMIT));
+    }
+
+    /// 当前连接数上限。
+    static int maxConnections() {
+        return maxConnections.get();
+    }
+
+    /// 一个下载按每这个字节数一个连接起步（至多当前上限）。
     static final long INITIAL_PIECE = 64 * 1024;
     /// 拆分可以留下的最小一半（IDM 把片拆到 ≤ 12.6 KB）。
     static final long MIN_SPLIT = 12 * 1024;
@@ -125,9 +142,10 @@ final class SegmentedDownloader {
         return (System.nanoTime() - debugT0) / 1_000_000;
     }
 
-    /// 返回 `size` 字节的文件起步用多少条连接。
+    /// 返回 `size` 字节的文件起步用多少条连接：每 [INITIAL_PIECE] 字节一条，
+    /// 至多当前上限（设置里的“下载连接数”）。
     static int connectionsFor(long size) {
-        return (int) MathUtils.clamp(size / INITIAL_PIECE, 1, MAX_CONNECTIONS);
+        return (int) MathUtils.clamp(size / INITIAL_PIECE, 1, maxConnections.get());
     }
 
     /// 服务器无视 Range：整份文件只能由从 0 开始流的那条连接携带。
