@@ -10,11 +10,14 @@ import org.jackhuang.hmcl.util.function.ExceptionalFunction;
 import org.jackhuang.hmcl.util.io.ChecksumMismatchException;
 import org.jackhuang.hmcl.util.io.CompressingUtils;
 import org.jackhuang.hmcl.util.io.FileUtils;
+import org.jackhuang.hmcl.util.io.IOUtils;
 import org.jackhuang.hmcl.util.io.UrlResponseInfo;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.channels.FileChannel;
 import java.nio.file.FileSystem;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -189,14 +192,30 @@ public class FileDownloadTask extends FetchTask<@Nullable Void> {
                                                               ExceptionalFunction<Path, T, IOException> publish) throws IOException {
         @Nullable MessageDigest digest;
         OutputStream output;
+        FileChannel fileOutput;
         try {
             digest = check != null && !check.checksum().isEmpty() ? DigestUtils.getDigest(check.algorithm()) : null;
-            output = Files.newOutputStream(temp, StandardOpenOption.WRITE);
+            fileOutput = FileChannel.open(temp, StandardOpenOption.WRITE, StandardOpenOption.CREATE);
+            output = java.nio.channels.Channels.newOutputStream(fileOutput);
         } catch (IOException | RuntimeException e) {
             deleteTempFile(temp);
             throw e;
         }
         return new Context<>() {
+            /// Whether the bytes arrived by positional writes (a segmented download), so the
+            /// checksum is computed by scanning the file afterwards instead of as they streamed.
+            private boolean segmented;
+
+            /// {@inheritDoc}
+            @Override
+            public @Nullable FileChannel openSegmented(long size) throws IOException {
+                // Pre-size the file: the holes created by truncating don't occupy disk on
+                // NTFS (sparse file), so every connection can write at its position at once.
+                fileOutput.truncate(size);
+                segmented = true;
+                return fileOutput;
+            }
+
             /// {@inheritDoc}
             @Override
             public void write(byte[] buffer, int offset, int len) throws IOException {
@@ -208,7 +227,20 @@ public class FileDownloadTask extends FetchTask<@Nullable Void> {
             /// {@inheritDoc}
             @Override
             public T finish() throws IOException {
-                output.close();
+                fileOutput.close();
+
+                if (segmented && digest != null) {
+                    // A segmented download writes at positions, so bytes don't arrive in
+                    // order: the checksum is computed by scanning the file once afterwards.
+                    try (InputStream in = Files.newInputStream(temp)) {
+                        byte[] buffer = new byte[IOUtils.DEFAULT_BUFFER_SIZE];
+                        int len;
+                        while ((len = in.read(buffer)) >= 0) {
+                            digest.update(buffer, 0, len);
+                        }
+                    }
+                }
+
                 if (digest != null) {
                     String actual = HexFormat.of().formatHex(digest.digest());
                     if (!check.checksum().equalsIgnoreCase(actual))
