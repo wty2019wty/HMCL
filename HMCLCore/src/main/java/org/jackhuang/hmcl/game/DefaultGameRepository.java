@@ -81,6 +81,10 @@ public abstract class DefaultGameRepository implements GameRepository {
     /// Atomically holds the repository's sole open draft, or `null` when no draft is active.
     private final AtomicReference<@Nullable DefaultGameRepositoryDraft> activeDraft = new AtomicReference<>();
 
+    /// Guards draft activation and stale rollback cleanup so cleanup never observes a draft as idle
+    /// while a new draft is being activated.
+    private final Object draftLifecycleLock = new Object();
+
     /// Whether at least one full refresh has completed since the base directory was set.
     private volatile boolean loaded;
 
@@ -206,6 +210,7 @@ public abstract class DefaultGameRepository implements GameRepository {
 
     /// Reloads and publishes repository state while the caller owns the direct-write session.
     private void refreshRepository() {
+        cleanupStaleRollbackDirectoriesIfIdle(getSnapshot().getLayout().getBaseDirectory());
         DefaultGameRepositorySnapshot newSnapshot = createSnapshot(getSnapshot().getLayout());
         DefaultGameRepositoryLayout layout = newSnapshot.getLayout();
 
@@ -343,6 +348,43 @@ public abstract class DefaultGameRepository implements GameRepository {
         return GameInstanceManifest.fromJson(object, false);
     }
 
+    /// Moves modpack-update backups belonging to one instance to a renamed instance id.
+    ///
+    /// Backup directories below `<baseDirectory>/backup` are named `<instanceId>-<randomNumber>`.
+    /// A directory whose target name already exists is left in place, and a failure to move one
+    /// backup does not stop the remaining backups or the surrounding draft commit; the remaining
+    /// directories stay orphaned and can still be removed through the repository-wide cleanup.
+    ///
+    /// @param baseDirectory the repository base directory
+    /// @param from          the previous instance id
+    /// @param to            the new instance id
+    static void moveInstanceBackups(Path baseDirectory, GameInstanceID from, GameInstanceID to) {
+        Path backupRoot = baseDirectory.resolve("backup");
+        if (!Files.isDirectory(backupRoot)) {
+            return;
+        }
+        try (Stream<Path> stream = Files.list(backupRoot)) {
+            for (Path source : stream
+                    .filter(Files::isDirectory)
+                    .filter(path -> org.jackhuang.hmcl.modpack.ModpackUpdateTask.isBackupNameForInstance(path.getFileName().toString(), from.id()))
+                    .toList()) {
+                String suffix = source.getFileName().toString().substring(from.id().length());
+                Path target = backupRoot.resolve(to.id() + suffix);
+                if (Files.exists(target)) {
+                    LOG.warning("Keeping modpack backup " + source + " because " + target + " already exists");
+                    continue;
+                }
+                try {
+                    Files.move(source, target);
+                } catch (IOException e) {
+                    LOG.warning("Failed to move modpack backup " + source + " to " + target, e);
+                }
+            }
+        } catch (IOException e) {
+            LOG.warning("Unable to list modpack backups below " + backupRoot, e);
+        }
+    }
+
     static void moveInstanceFiles(Path baseDirectory, GameInstanceID from, GameInstanceID to) throws IOException {
         Path instancesDir = baseDirectory.resolve("versions");
         Path fromDir = instancesDir.resolve(from.id());
@@ -395,11 +437,12 @@ public abstract class DefaultGameRepository implements GameRepository {
         try (DefaultGameRepositoryDraft draft = openDraft()) {
             draft.rename(from, to);
             draft.commit();
-            return true;
         } catch (IOException | JsonParseException | NoSuchGameInstanceException | IllegalArgumentException e) {
             LOG.warning("Unable to rename instance " + from + " to " + to, e);
             return false;
         }
+        moveInstanceBackups(getBaseDirectory(), from, to);
+        return true;
     }
 
     /// Removes an instance from the published index and attempts to remove its backing directory.
@@ -480,14 +523,39 @@ public abstract class DefaultGameRepository implements GameRepository {
         }
     }
 
+    /// Cleans stale rollback directories only when no draft is active.
+    ///
+    /// Holding [#draftLifecycleLock] ensures a concurrent [#openDraft()] cannot activate a draft
+    /// and start creating a rollback directory while cleanup deletes `commit-*` directories.
+    ///
+    /// @param baseDirectory the repository base directory
+    private void cleanupStaleRollbackDirectoriesIfIdle(Path baseDirectory) {
+        synchronized (draftLifecycleLock) {
+            if (activeDraft.get() == null) {
+                DefaultGameRepositoryDraft.cleanupStaleRollbackDirectories(baseDirectory);
+            }
+        }
+    }
+
     /// Opens a draft for staging instance index changes and committing them once.
     ///
     /// @return a new open draft
     @Override
     public DefaultGameRepositoryDraft openDraft() {
         DefaultGameRepositoryDraft draft = new DefaultGameRepositoryDraft(this);
-        if (!activeDraft.compareAndSet(null, draft)) {
-            throw new IllegalStateException("Another repository draft is already open");
+        synchronized (draftLifecycleLock) {
+            if (!activeDraft.compareAndSet(null, draft)) {
+                throw new IllegalStateException("Another repository draft is already open");
+            }
+            try {
+                // No rollback directory has been created for this draft yet, so any remaining
+                // commit directory belongs to an interrupted earlier commit or failed cleanup.
+                DefaultGameRepositoryDraft.cleanupStaleRollbackDirectories(
+                        draft.getBaseSnapshot().getLayout().getBaseDirectory());
+            } catch (RuntimeException e) {
+                activeDraft.compareAndSet(draft, null);
+                throw e;
+            }
         }
         return draft;
     }

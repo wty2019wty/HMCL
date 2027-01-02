@@ -18,6 +18,28 @@ import java.nio.file.Path;
 @NotNullByDefault
 public class ModpackUpdateTask extends Task<@Nullable Void> {
 
+    /// Returns whether a backup directory name belongs to the supplied instance.
+    ///
+    /// Modpack update backups are named `<instanceId>-<randomNumber>`. Requiring the suffix to be
+    /// digits prevents an instance such as `foo` from claiming backups of `foo-bar`.
+    ///
+    /// @param name       the backup directory name
+    /// @param instanceId the instance id
+    /// @return whether the directory name belongs to the instance
+    public static boolean isBackupNameForInstance(String name, String instanceId) {
+        String prefix = instanceId + "-";
+        if (!name.startsWith(prefix) || name.length() == prefix.length()) {
+            return false;
+        }
+        for (int i = prefix.length(); i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// The fixed pre-update instance snapshot.
     private final DefaultGameInstance instance;
 
